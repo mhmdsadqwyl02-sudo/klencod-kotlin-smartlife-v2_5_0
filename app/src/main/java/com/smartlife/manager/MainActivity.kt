@@ -9,6 +9,10 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Looper
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -36,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private var fileCb: ValueCallback<Array<Uri>>? = null
     private var pendingText: String? = null
+    private var cfgId = AppWidgetManager.INVALID_APPWIDGET_ID   // وضع إعداد ويدجت الشاشة الرئيسية
     private val host = "appassets.androidplatform.net"
 
     // رموز الطلبات: 11/15 نغمات الهاتف (مهام/عادات)، 14/16 ملف صوتي من الهاتف (مهام/عادات)
@@ -47,6 +52,14 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        if (intent?.action == AppWidgetManager.ACTION_APPWIDGET_CONFIGURE) {
+            cfgId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+            setResult(RESULT_CANCELED, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, cfgId))
+            if (cfgId == AppWidgetManager.INVALID_APPWIDGET_ID) { finish(); return }
+            // «إضافة إلى الشاشة الرئيسية» من داخل التطبيق: ربط تلقائي دون عرض أي شاشة
+            val pin = WidgetStore.takePendingPin(this)
+            if (pin != null && WidgetStore.hasWidget(this, pin)) { cfgFinish(pin, cfgId); return }
+        }
         web = WebView(this)
         setContentView(web)
         val loader = WebViewAssetLoader.Builder()
@@ -79,24 +92,80 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
-        web.loadUrl("https://$host/assets/index.html")
+        val frag = if (cfgId != AppWidgetManager.INVALID_APPWIDGET_ID)
+            "#cfg=$cfgId" + (WidgetStore.mapped(this, cfgId)?.let { "&w=$it" } ?: "") else ""
+        web.loadUrl("https://$host/assets/index.html$frag")
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
     }
 
     // توفير البطارية: إيقاف مؤقتات الصفحة تماماً عندما يكون التطبيق في الخلفية
-    override fun onPause() { super.onPause(); web.onPause(); web.pauseTimers() }
-    override fun onResume() { super.onResume(); web.onResume(); web.resumeTimers() }
+    override fun onPause() { super.onPause(); if (::web.isInitialized) { web.onPause(); web.pauseTimers() } }
+    override fun onResume() { super.onResume(); if (::web.isInitialized) { web.onResume(); web.resumeTimers() } }
 
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleIntent(intent) }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent); setIntent(intent)
+        if (intent.action == AppWidgetManager.ACTION_APPWIDGET_CONFIGURE) { recreate(); return }   // إعداد ويدجت جديد أثناء فتح التطبيق
+        handleIntent(intent)
+    }
 
     private fun handleIntent(i: Intent?) {
         if (i == null) return
         val id = i.getStringExtra("taskId") ?: ""
         if (id.isNotEmpty()) { web.evaluateJavascript("openTask(" + JSONObject.quote(id) + ")", null); i.removeExtra("taskId") }
         val pg = i.getStringExtra("page")
-        if (pg == "wg") { web.evaluateJavascript("go('wg')", null); i.removeExtra("page") }
+        if (pg == "wg" && cfgId == AppWidgetManager.INVALID_APPWIDGET_ID) { web.evaluateJavascript("go('wg')", null); i.removeExtra("page") }
+    }
+
+    private fun cfgFinish(wid: String, id: Int) {
+        WidgetStore.setMap(this, id, wid)
+        WidgetRenderer.update(this, AppWidgetManager.getInstance(this), id)
+        WidgetRenderer.scheduleTick(this)
+        setResult(RESULT_OK, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id))
+        finish()
+    }
+
+    // ---- الموقع (لأوقات الصلاة) ----
+    private fun js(code: String) { runOnUiThread { web.evaluateJavascript(code, null) } }
+
+    private fun deliver(l: Location) { js("onLocation(${l.latitude},${l.longitude})") }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchLocation() {
+        val lm = getSystemService(LOCATION_SERVICE) as LocationManager
+        var best: Location? = null
+        for (p in lm.getProviders(true)) {
+            try { val l = lm.getLastKnownLocation(p); if (l != null && (best == null || l.time > best.time)) best = l } catch (e: Exception) { }
+        }
+        if (best != null && System.currentTimeMillis() - best.time < 6 * 3600_000L) { deliver(best); return }
+        val prov = when {
+            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            else -> null
+        }
+        if (prov == null) { if (best != null) deliver(best) else js("onLocationErr('off')"); return }
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                lm.getCurrentLocation(prov, null, ContextCompat.getMainExecutor(this)) { l ->
+                    if (l != null) deliver(l) else js("onLocationErr('none')")
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                lm.requestSingleUpdate(prov, object : LocationListener {
+                    override fun onLocationChanged(l: Location) { deliver(l) }
+                    override fun onProviderEnabled(p: String) {}
+                    override fun onProviderDisabled(p: String) {}
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(p: String?, st: Int, ex: Bundle?) {}
+                }, Looper.getMainLooper())
+            }
+        } catch (e: Exception) { js("onLocationErr('none')") }
+    }
+
+    override fun onRequestPermissionsResult(rc: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(rc, perms, res)
+        if (rc == 2) { if (res.any { it == PackageManager.PERMISSION_GRANTED }) fetchLocation() else js("onLocationErr('denied')") }
     }
 
     private fun soundChanged() { web.evaluateJavascript("nativeSoundChanged()", null) }
@@ -212,6 +281,14 @@ class MainActivity : AppCompatActivity() {
             return arr.toString()
         }
 
+        @JavascriptInterface fun cfgDone(id: Int, wid: String) { runOnUiThread { cfgFinish(wid, id) } }
+        @JavascriptInterface fun cfgCancel() { runOnUiThread { finish() } }
+        @JavascriptInterface fun requestLocation() {
+            runOnUiThread {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) fetchLocation()
+                else requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION), 2)
+            }
+        }
         @JavascriptInterface fun saveWidgets(json: String) {
             try { WidgetStore.saveSnap(this@MainActivity, json); WidgetRenderer.updateAll(this@MainActivity) } catch (e: Exception) { }
         }

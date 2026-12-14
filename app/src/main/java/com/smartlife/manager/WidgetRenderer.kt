@@ -31,6 +31,11 @@ object WidgetStore {
     fun mapped(c: Context, appWidgetId: Int): String? = map(c).optString(appWidgetId.toString()).ifEmpty { null }
     fun setMap(c: Context, appWidgetId: Int, wid: String) { p(c).edit().putString("map", map(c).put(appWidgetId.toString(), wid).toString()).apply() }
     fun unmap(c: Context, appWidgetId: Int) { val m = map(c); m.remove(appWidgetId.toString()); p(c).edit().putString("map", m.toString()).apply() }
+    fun hasWidget(c: Context, wid: String): Boolean {
+        val a = snap(c).optJSONArray("wg") ?: return false
+        for (i in 0 until a.length()) if (a.getJSONObject(i).optString("id") == wid) return true
+        return false
+    }
     fun setPendingPin(c: Context, wid: String) { p(c).edit().putString("pin", wid + "|" + System.currentTimeMillis()).apply() }
     fun takePendingPin(c: Context): String? {
         val v = p(c).getString("pin", null) ?: return null
@@ -107,7 +112,7 @@ object WidgetRenderer {
     private fun clickPi(c: Context, id: Int, w: JSONObject?): PendingIntent? {
         val fl = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         if (w == null) {   // غير مربوط: الضغط يفتح شاشة الاختيار
-            return PendingIntent.getActivity(c, id, Intent(c, WgConfigActivity::class.java)
+            return PendingIntent.getActivity(c, id, Intent(c, MainActivity::class.java).setAction(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), fl)
         }
         val tap = w.optJSONObject("tap")
@@ -318,22 +323,79 @@ object WidgetRenderer {
 
     private fun prayRow(k: K, cv: Canvas, xl: Float, xr: Float, y0: Float, h: Float, cal: Calendar) {
         val d = k.d
+        val pi = k.snap.optJSONObject("pi")
         val arr = k.snap.optJSONObject("pt")?.optJSONArray(k.today)
-        if (arr == null || arr.length() < 6) { k.txt(cv, "افتح التطبيق لتحديث المواقيت", (xl + xr) / 2, y0 + h / 2, 11f, false, 190, Paint.Align.CENTER); return }
+        if (pi == null || !pi.optBoolean("loc") || arr == null || arr.length() < 6) {
+            k.txt(cv, "حدّد موقعك من الإعدادات ← أوقات الصلاة", (xl + xr) / 2, y0 + h / 2, 11f, false, 200, Paint.Align.CENTER); return
+        }
         val now = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-        var nx = -1
-        for (i in 0 until 6) if (toMin(arr.getString(i)) > now) { nx = i; break }
-        val names = arrayOf("الفجر", "الشروق", "الظهر", "العصر", "المغرب", "العشاء")
-        val hi = if (nx < 0) 0 else nx
-        val cw = (xr - xl) / 6
-        for (i in 0 until 6) {
-            val cx = xr - (i + .5f) * cw
+        val jum = pi.optBoolean("jum", true) && cal.get(Calendar.DAY_OF_WEEK) == Calendar.FRIDAY
+        val names = arrayOf("الفجر", "الشروق", if (jum) "الجمعة" else "الظهر", "العصر", "المغرب", "العشاء")
+        val idx = (0..5).filter { pi.optBoolean("sun", true) || it != 1 }
+        val iq = pi.optJSONArray("iq")
+        val cur = idx.lastOrNull { it != 1 && toMin(arr.getString(it)) <= now }
+        var hi: Int
+        val line: String
+        if (pi.optBoolean("iqOn") && cur != null && iq != null && iq.optInt(cur) > 0 && now < toMin(arr.getString(cur)) + iq.optInt(cur)) {
+            hi = cur
+            line = "الإقامة بعد " + (toMin(arr.getString(cur)) + iq.optInt(cur) - now) + " د"
+        } else {
+            val nx = idx.firstOrNull { toMin(arr.getString(it)) > now }
+            val df = (if (nx == null) toMin(arr.getString(idx[0])) + 1440 else toMin(arr.getString(nx))) - now
+            hi = nx ?: idx[0]
+            line = names[hi] + " بعد " + (df / 60) + " س " + (df % 60) + " د"
+        }
+        val cw = (xr - xl) / idx.size
+        for ((j, i) in idx.withIndex()) {
+            val cx = xr - (j + .5f) * cw
             if (i == hi) cv.drawRoundRect(RectF(cx - cw * .47f, y0, cx + cw * .47f, y0 + h * .72f), 10 * d, 10 * d, k.fill(Color.WHITE, 50))
             k.txt(cv, names[i], cx, y0 + h * .28f, 9f, false, 200, Paint.Align.CENTER)
             k.txt(cv, k.hm(arr.getString(i)), cx, y0 + h * .58f, 9.5f, true, 255, Paint.Align.CENTER)
         }
-        val df = (if (nx < 0) toMin(arr.getString(0)) + 1440 else toMin(arr.getString(nx))) - now
-        k.txt(cv, names[hi] + " بعد " + (df / 60) + " س " + (df % 60) + " د", (xl + xr) / 2, y0 + h * .93f, 10f, false, 210, Paint.Align.CENTER)
+        k.txt(cv, line, (xl + xr) / 2, y0 + h * .93f, 10f, false, 210, Paint.Align.CENTER)
+    }
+
+    private fun kwEval(expr: String, now: Long): String {
+        var s = Regex("\\\$df\\(([^)]*)\\)\\\$").replace(expr) { m ->
+            try { SimpleDateFormat(m.groupValues[1], Locale.forLanguageTag("ar-u-nu-latn")).format(Date(now)) } catch (e: Exception) { "" }
+        }
+        s = Regex("\\\$[^\$]*\\\$").replace(s, "")
+        return s
+    }
+
+    /** ويدجت مستورد من ملف kwgt: نصوص وأشكال بسيطة موضوعة نسبةً إلى مقاس التصميم الأصلي. */
+    private fun drawKw(k: K, cv: Canvas) {
+        val kw = k.w.optJSONObject("kw") ?: return
+        val items = kw.optJSONArray("items") ?: return
+        val kwW = kw.optDouble("W", 400.0).toFloat(); val kwH = kw.optDouble("H", 400.0).toFloat()
+        val u = min(k.W / kwW, k.H / kwH)
+        for (i in 0 until items.length()) {
+            val o = items.getJSONObject(i)
+            val x = k.W * o.optDouble("ax", .5).toFloat() + u * o.optDouble("x", 0.0).toFloat()
+            val y = k.H * o.optDouble("ay", .5).toFloat() + u * o.optDouble("y", 0.0).toFloat()
+            val base = col(o.optString("c"), Color.WHITE)
+            val alpha = (o.optDouble("a", 1.0) * 255).toInt().coerceIn(0, 255)
+            if (o.optString("k") == "t") {
+                val p = TextPaint(Paint.ANTI_ALIAS_FLAG)
+                val fid = o.optString("f")
+                p.typeface = if (fid.isNotEmpty()) typeface(k.c, "f:$fid") else k.tf
+                p.textSize = u * o.optDouble("s", 20.0).toFloat()
+                p.color = base; p.alpha = alpha
+                p.textAlign = when (o.optString("al")) { "L" -> Paint.Align.LEFT; "R" -> Paint.Align.RIGHT; else -> Paint.Align.CENTER }
+                cv.drawText(k.num(kwEval(o.optString("tx"), k.now)), x, y + p.textSize * .35f, p)
+            } else {
+                val hw = u * o.optDouble("w", 100.0).toFloat() / 2; val hh = u * o.optDouble("h", 100.0).toFloat() / 2
+                val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                p.color = base; p.alpha = alpha
+                if (o.optInt("st") == 1) { p.style = Paint.Style.STROKE; p.strokeWidth = u * o.optDouble("sw", 4.0).toFloat() }
+                val r = RectF(x - hw, y - hh, x + hw, y + hh)
+                when (o.optString("sh")) {
+                    "o" -> cv.drawOval(r, p)
+                    "r" -> cv.drawRoundRect(r, min(hw, hh) * .36f, min(hw, hh) * .36f, p)
+                    else -> cv.drawRect(r, p)
+                }
+            }
+        }
     }
 
     private fun drawFx(k: K, cv: Canvas, r: RectF, radius: Float) {
@@ -532,6 +594,7 @@ object WidgetRenderer {
                     k.txt(cv, "$days يوم", xr, H - py - 6 * d, 28f, true, 255, Paint.Align.RIGHT, true)
                 }
             }
+            "kw" -> drawKw(k, cv)
             "hab" -> {
                 val hs = snapHabits(k)
                 val done = hs.count { it.optInt("d") >= it.optInt("tg", 1) }
